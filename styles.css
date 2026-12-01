@@ -61,6 +61,28 @@ body {
   opacity: 0.4;
 }
 
+/* The action only takes up room while the note row is hovered. */
+.nav-files-container .nav-file-title > .immersive-folder-copy-path {
+  display: none;
+  flex: 0 0 auto;
+  inline-size: var(--size-4-5);
+  block-size: var(--size-4-4);
+  margin-inline-start: auto;
+  padding: 0;
+  --icon-size: var(--icon-xs);
+}
+
+@media (any-hover: hover) {
+  .nav-files-container:not(.immersive-folder-sorting)
+    .nav-file-title:hover:not(
+      .immersive-folder-on .nav-file-title:not(.immersive-folder-reveal),
+      :has([contenteditable="true"])
+    )
+    > .immersive-folder-copy-path {
+    display: inline-flex;
+  }
+}
+
 /* ── The cover ─────────────────────────────────────────────────────────── */
 
 /* The further a row sits from the folder in focus, the fainter its bar. The

@@ -1,12 +1,14 @@
 import {
   addIcon,
   App,
+  FileSystemAdapter,
   Notice,
   Platform,
   Plugin,
   PluginSettingTab,
   SettingDefinitionItem,
   setIcon,
+  setTooltip,
   TFolder,
 } from "obsidian";
 
@@ -38,6 +40,7 @@ type ToolbarButtons = "both" | "immersive" | "sort" | "none";
 interface ImmersiveFolderSettings {
   language: Language;
   toolbarButtons: ToolbarButtons;
+  showCopyPath: boolean;
   enabled: boolean;
   keepActiveInView: boolean;
   collapseOthers: boolean;
@@ -85,6 +88,7 @@ function openHotkeySettings(app: App, query: string): void {
 const DEFAULT_SETTINGS: ImmersiveFolderSettings = {
   language: "auto",
   toolbarButtons: "both",
+  showCopyPath: true,
   enabled: false,
   keepActiveInView: true,
   collapseOthers: true,
@@ -130,6 +134,11 @@ interface Strings {
   sortModeOff: string;
   sortCommand: string;
   dragHint: string;
+  showCopyPath: string;
+  showCopyPathDesc: string;
+  copyPath: string;
+  pathCopied: string;
+  pathCopyFailed: string;
   /* The line above the tree while arranging; `{key}` is drawn as the key. */
   sortExitHint: string;
   /* Nothing open, so nothing to immerse in. */
@@ -215,6 +224,11 @@ const EN: Strings = {
   sortModeOn: "Done arranging",
   sortCommand: "Toggle folder arrange mode",
   dragHint: "Drag to reorder",
+  showCopyPath: "Show the copy path button on hover",
+  showCopyPathDesc: "Hover over a note in the file explorer to see the button for copying its absolute path.",
+  copyPath: "Copy absolute path",
+  pathCopied: "Absolute path copied",
+  pathCopyFailed: "Could not copy the absolute path",
   sortExitHint: "Press {key} when you are done",
   needFile: "Open a note first",
   blockedBySort: "Leave folder arrange mode first",
@@ -286,6 +300,11 @@ const ZH: Strings = {
   sortModeOn: "完成调整",
   sortCommand: "切换调整文件夹顺序模式",
   dragHint: "拖动调整排序",
+  showCopyPath: "悬停时显示路径复制按钮",
+  showCopyPathDesc: "将鼠标移到文件列表中的笔记上，点击右侧按钮即可复制绝对路径。",
+  copyPath: "复制绝对路径",
+  pathCopied: "已复制绝对路径",
+  pathCopyFailed: "未能复制绝对路径",
   sortExitHint: "按 {key} 完成调整",
   needFile: "请先打开一篇笔记",
   blockedBySort: "请先退出「调整文件夹顺序」模式",
@@ -314,6 +333,7 @@ function stringsFor(language: Language): Strings {
 const BODY_CLASS = "immersive-folder-on";
 const BUTTON_CLASS = "immersive-folder-button";
 const SORT_BUTTON_CLASS = "immersive-folder-sort-button";
+const COPY_PATH_CLASS = "immersive-folder-copy-path";
 /* On whichever of the two buttons is waiting for the other mode to finish. */
 const DISABLED_CLASS = "immersive-folder-blocked";
 /* Marks a row the cover should spare. Set from here, matched in styles.css:
@@ -402,6 +422,7 @@ export default class ImmersiveFolderPlugin extends Plugin {
   /* The explorer builds and discards rows as you scroll, so a row can turn up
      at any moment and has to arrive already marked. */
   private readonly observer = new MutationObserver(() => this.applyMarks());
+  private readonly copyPathButtons = new Map<HTMLElement, HTMLButtonElement>();
   readonly orderStore = new OrderStore(this);
   private readonly dragSort = new DragSort({
     /* Read fresh rather than passed once, so switching language takes effect
@@ -442,6 +463,10 @@ export default class ImmersiveFolderPlugin extends Plugin {
     this.register(() => this.observer.disconnect());
     this.register(() => this.clearMarks());
     this.register(() => this.removeButtons());
+    this.register(() => {
+      for (const button of this.copyPathButtons.values()) button.remove();
+      this.copyPathButtons.clear();
+    });
     this.register(() => this.releaseSorting());
     this.register(() => this.dragSort.setActive(false));
     this.register(() => this.dropSweep());
@@ -757,10 +782,13 @@ export default class ImmersiveFolderPlugin extends Plugin {
 
   private observeExplorer(): void {
     for (const container of this.explorerQuery(".nav-files-container")) {
-      /* childList only. Marking a row sets a class, and watching attributes
-         as well would make every pass schedule another one. Re-observing a
-         container it already watches is harmless. */
-      this.observer.observe(container, { childList: true, subtree: true });
+      /* Watch the path when an existing row is reused. Ignore the classes and
+         labels this plugin writes so they do not schedule another pass. */
+      this.observer.observe(container, {
+        childList: true,
+        subtree: true,
+        attributeFilter: ["data-path"],
+      });
     }
   }
 
@@ -776,10 +804,23 @@ export default class ImmersiveFolderPlugin extends Plugin {
   private applyMarks(): void {
     const focus = this.focusPath;
     const steps = focus === null ? null : this.fadeSteps(focus);
-
-    for (const row of this.explorerQuery(
+    const vault = this.app.vault;
+    const canCopyPath =
+      this.settings.showCopyPath &&
+      Platform.isDesktopApp &&
+      vault.adapter instanceof FileSystemAdapter;
+    const rows = this.explorerQuery(
       ".nav-files-container .tree-item-self[data-path]"
-    )) {
+    );
+    const renderedRows = canCopyPath ? new Set(rows) : null;
+
+    for (const [row, button] of this.copyPathButtons) {
+      if (renderedRows?.has(row) && button.parentElement === row) continue;
+      button.remove();
+      this.copyPathButtons.delete(row);
+    }
+
+    for (const row of rows) {
       const path = row.getAttribute("data-path");
       const spared =
         focus !== null && path !== null && this.spares(path, focus);
@@ -788,6 +829,69 @@ export default class ImmersiveFolderPlugin extends Plugin {
         row,
         spared || path === null ? 0 : (steps?.get(path) ?? 0)
       );
+      const isNote =
+        canCopyPath &&
+        path !== null &&
+        row.matches(".nav-file-title") &&
+        vault.getFileByPath(path)?.extension === "md";
+      if (isNote || this.copyPathButtons.has(row)) {
+        this.syncCopyPathButton(row, isNote);
+      }
+    }
+  }
+
+  private syncCopyPathButton(row: HTMLElement, isNote: boolean): void {
+    let button = this.copyPathButtons.get(row);
+    if (!isNote) {
+      button?.remove();
+      this.copyPathButtons.delete(row);
+      return;
+    }
+    if (!button) {
+      button = row.createEl("button", {
+        cls: `clickable-icon ${COPY_PATH_CLASS}`,
+      });
+      button.type = "button";
+      button.tabIndex = -1;
+      setIcon(button, "file-symlink");
+      /* The row is independently clickable and draggable. Keep a press on
+         the button from starting either gesture on the row. */
+      button.addEventListener("mousedown", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      });
+      button.addEventListener("dblclick", (event) => event.stopPropagation());
+      button.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void this.copyAbsolutePath(row);
+      });
+      this.copyPathButtons.set(row, button);
+    }
+    const label = this.t.copyPath;
+    if (button.getAttribute("aria-label") !== label) {
+      setTooltip(button, label, { placement: "top", delay: 300 });
+    }
+  }
+
+  private async copyAbsolutePath(row: HTMLElement): Promise<void> {
+    const vault = this.app.vault;
+    const adapter = vault.adapter;
+    const path = row.getAttribute("data-path");
+    const file = path === null ? null : vault.getFileByPath(path);
+    const clipboard = row.ownerDocument.defaultView?.navigator.clipboard;
+    if (
+      !(adapter instanceof FileSystemAdapter) ||
+      file?.extension !== "md" ||
+      !clipboard
+    ) {
+      new Notice(this.t.pathCopyFailed);
+      return;
+    }
+    try {
+      await clipboard.writeText(adapter.getFullPath(file.path));
+      new Notice(this.t.pathCopied);
+    } catch {
+      new Notice(this.t.pathCopyFailed);
     }
   }
 
@@ -1318,6 +1422,12 @@ class ImmersiveFolderSettingTab extends PluginSettingTab {
           openHotkeySettings(this.app, this.plugin.manifest.name),
       },
       {
+        name: t.showCopyPath,
+        desc: t.showCopyPathDesc,
+        visible: () => Platform.isDesktopApp,
+        control: { type: "toggle", key: "showCopyPath" },
+      },
+      {
         name: t.keepInView,
         desc: t.keepInViewDesc,
         control: { type: "toggle", key: "keepActiveInView" },
@@ -1368,6 +1478,9 @@ class ImmersiveFolderSettingTab extends PluginSettingTab {
            written here. */
         await plugin.applyCollapseOthers(Boolean(value));
         return;
+      case "showCopyPath":
+        plugin.settings.showCopyPath = Boolean(value);
+        break;
       case "keepActiveInView":
 
         plugin.settings.keepActiveInView = Boolean(value);

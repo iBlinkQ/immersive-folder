@@ -34,6 +34,10 @@ nothing to select.
 
 The state is remembered across restarts.
 
+On desktop, hover over a note in the file explorer and click the copy icon on
+the right to copy its absolute path. The button is enabled by default and
+can be turned off in the plugin settings.
+
 ### Arranging the folders
 
 Press the up-and-down arrow button at the top of the file explorer. Every
