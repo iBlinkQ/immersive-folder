@@ -27,8 +27,8 @@ import { nameOf, parentKey } from "./order";
    `activeDocument` follows the *focused window* rather than the tree, so
    opening Settings (its own window in 1.13) or clicking into a popped-out
    note pointed every query below at a document with no file list in it. Both
-   are answered the same way: the host names the documents that actually hold
-   an explorer, and everything here sweeps those. */
+   are answered the same way: the host names the native explorer roots and
+   every tree query stays inside them. */
 const ROW = ".tree-item-self[data-path]";
 /* The box a row actually occupies in the layout. For a folder it wraps the
    folder together with its children, which is why the settle animation moves
@@ -102,11 +102,8 @@ export interface DragSortHost {
   /* The tooltip a row carries while the mode is on. A function rather than a
      string so a language change is picked up on the next pass. */
   hint(): string;
-  /* Every document with a file explorer in it. A function, and asked afresh
-     on each pass, because only the host can put the question to the workspace
-     and because the answer changes: a pane can be popped into a new window
-     while the mode is open. */
-  documents(): Document[];
+  /* Native explorer views, including ones in popped-out windows. */
+  roots(): HTMLElement[];
   /* Whether this row takes part at all — which, as the host has it, means
      "is this a folder". A row that does not take part gets no grip: a handle
      that cannot be used is worse than none, and its absence is what tells the
@@ -138,10 +135,13 @@ const TYPING = 'input, textarea, [contenteditable="true"], .cm-editor';
    target from that window fails the check against this one and the handler
    quietly does nothing there. Asking whether the target can answer closest()
    is the same question with the realm left out of it. */
-function closestTo(target: EventTarget | null, selector: string): boolean {
-  const node = target as { closest?: (s: string) => unknown } | null;
-  if (typeof node?.closest !== "function") return false;
-  return node.closest(selector) !== null;
+function closestTo<T extends Element = Element>(
+  target: EventTarget | null,
+  selector: string
+): T | null {
+  const node = target as Element | null;
+  if (typeof node?.closest !== "function") return null;
+  return node.closest<T>(selector);
 }
 
 interface Landing {
@@ -166,6 +166,7 @@ export class DragSort {
      convention: it detaches on plugin unload, but these have to come and go
      with the mode, and to follow whichever documents the explorer is in. */
   private boundDocs: Document[] = [];
+  private boundContainers: HTMLElement[] = [];
   /* Every row that has been given a grip, kept because querying the document
      on the way out is not enough: the explorer recycles rows as you scroll,
      and a row scrolled out of view is gone from the document while its
@@ -183,7 +184,7 @@ export class DragSort {
   setActive(on: boolean): void {
     if (this.active === on) return;
     this.active = on;
-    if (on) this.start();
+    if (on) this.refresh();
     else this.stop();
   }
 
@@ -191,27 +192,46 @@ export class DragSort {
      observer has already stopped watching. */
   refresh(): void {
     if (!this.active) return;
+    const containers = this.containers();
+    if (this.source && !this.containerOf(this.source)) this.clear();
+    for (const container of this.boundContainers) {
+      if (containers.includes(container)) continue;
+      container.removeClass(MODE_CLASS, DRAGGING_MODE_CLASS);
+      container.parentElement
+        ?.querySelector(`:scope > .${EXIT_HINT_CLASS}`)?.remove();
+    }
+    this.observer.disconnect();
+    for (const container of containers) {
+      container.addClass(MODE_CLASS);
+      this.observer.observe(container, { childList: true, subtree: true });
+    }
+    this.boundContainers = containers;
+
+    const docs = Array.from(
+      new Set(this.host.roots().map((root) => root.ownerDocument))
+    );
+    for (const doc of this.boundDocs) {
+      if (!docs.includes(doc)) this.unbindDocument(doc);
+    }
+    for (const doc of docs) {
+      if (!this.boundDocs.includes(doc)) this.bindDocument(doc);
+    }
+    this.boundDocs = docs;
+
     this.decorate();
     this.signpost();
   }
 
-  private start(): void {
-    for (const container of this.containers()) {
-      container.addClass(MODE_CLASS);
-      this.observer.observe(container, { childList: true, subtree: true });
-    }
-
+  private bindDocument(doc: Document): void {
     /* Capture phase throughout: Obsidian listens for these further out, and
        capture runs outermost-first, so anything bound to the container itself
        can be cut off before it is ever reached. */
-    this.boundDocs = this.host.documents();
     const opts = { capture: true };
-    for (const doc of this.boundDocs) {
-      doc.addEventListener("dragstart", this.onDragStart, opts);
-      doc.addEventListener("dragover", this.onDragOver, opts);
-      doc.addEventListener("dragenter", this.onDragOver, opts);
-      doc.addEventListener("drop", this.onDrop, opts);
-      doc.addEventListener("dragend", this.onDragEnd, opts);
+    doc.addEventListener("dragstart", this.onDragStart, opts);
+    doc.addEventListener("dragover", this.onDragOver, opts);
+    doc.addEventListener("dragenter", this.onDragOver, opts);
+    doc.addEventListener("drop", this.onDrop, opts);
+    doc.addEventListener("dragend", this.onDragEnd, opts);
     /* Clicking and the context menu are both off while sorting. The grip sits
        where the collapse arrow was, so a click would fold the tree under the
        pointer or open a note — both move the ground while you are arranging
@@ -219,38 +239,39 @@ export class DragSort {
        starts with a long press, and the long press raises the file menu at
        the same time, so letting go lands you in a menu instead of finishing
        the drag. */
-      doc.addEventListener("click", this.onSuppress, opts);
-      doc.addEventListener("contextmenu", this.onSuppress, opts);
-      doc.addEventListener("keydown", this.onKeyDown, opts);
-    }
+    doc.addEventListener("click", this.onSuppress, opts);
+    doc.addEventListener("contextmenu", this.onSuppress, opts);
+    doc.addEventListener("keydown", this.onKeyDown, opts);
+  }
 
-    this.decorate();
-    this.signpost();
+  private unbindDocument(doc: Document): void {
+    const opts = { capture: true };
+    doc.removeEventListener("dragstart", this.onDragStart, opts);
+    doc.removeEventListener("dragover", this.onDragOver, opts);
+    doc.removeEventListener("dragenter", this.onDragOver, opts);
+    doc.removeEventListener("drop", this.onDrop, opts);
+    doc.removeEventListener("dragend", this.onDragEnd, opts);
+    doc.removeEventListener("click", this.onSuppress, opts);
+    doc.removeEventListener("contextmenu", this.onSuppress, opts);
+    doc.removeEventListener("keydown", this.onKeyDown, opts);
   }
 
   private stop(): void {
     this.observer.disconnect();
 
-    const opts = { capture: true };
     for (const doc of this.boundDocs) {
-      doc.removeEventListener("dragstart", this.onDragStart, opts);
-      doc.removeEventListener("dragover", this.onDragOver, opts);
-      doc.removeEventListener("dragenter", this.onDragOver, opts);
-      doc.removeEventListener("drop", this.onDrop, opts);
-      doc.removeEventListener("dragend", this.onDragEnd, opts);
-      doc.removeEventListener("click", this.onSuppress, opts);
-      doc.removeEventListener("contextmenu", this.onSuppress, opts);
-      doc.removeEventListener("keydown", this.onKeyDown, opts);
+      this.unbindDocument(doc);
     }
     this.boundDocs = [];
 
     this.clear();
     this.undecorate();
     for (const el of this.sweep(`.${EXIT_HINT_CLASS}`)) el.remove();
-    for (const container of this.containers()) {
+    for (const container of this.boundContainers) {
       container.removeClass(MODE_CLASS);
       container.removeClass(DRAGGING_MODE_CLASS);
     }
+    this.boundContainers = [];
   }
 
   /* ── The grips ──────────────────────────────────────────────────────── */
@@ -311,7 +332,7 @@ export class DragSort {
     }
     this.decorated.clear();
 
-    /* Then a sweep of the documents, in case anything was decorated by a pass
+    /* Then a sweep of the views, in case anything was decorated by a pass
        whose row has since been replaced by a different element. */
     for (const el of this.sweep(`.${HANDLE_CLASS}`)) {
       this.removeHandle(el);
@@ -321,13 +342,21 @@ export class DragSort {
     }
   }
 
-  /* One selector, across every document the host says holds a tree. */
+  /* One selector, scoped to the native explorer views. */
   private sweep(selector: string): HTMLElement[] {
     const found: HTMLElement[] = [];
-    for (const doc of this.host.documents()) {
-      found.push(...Array.from(doc.querySelectorAll<HTMLElement>(selector)));
+    for (const root of this.host.roots()) {
+      found.push(...Array.from(root.querySelectorAll<HTMLElement>(selector)));
     }
     return found;
+  }
+
+  private containerOf(target: EventTarget | null): HTMLElement | null {
+    const container = closestTo<HTMLElement>(target, CONTAINER);
+    if (!container) return null;
+    return this.host.roots().some((root) => root.contains(container))
+      ? container
+      : null;
   }
 
   private clearHint(row: HTMLElement): void {
@@ -390,9 +419,7 @@ export class DragSort {
   /* ── The drag ───────────────────────────────────────────────────────── */
 
   private readonly onSuppress = (event: MouseEvent): void => {
-    const target = event.target;
-    if (!(target instanceof Element)) return;
-    if (!target.closest(CONTAINER)) return;
+    if (!this.containerOf(event.target)) return;
 
     event.preventDefault();
     event.stopPropagation();
@@ -418,6 +445,12 @@ export class DragSort {
     if (event.key !== "Escape" || event.defaultPrevented) return;
     if (this.source) return;
     if (closestTo(event.target, TYPING)) return;
+    /* Other panels can have their own Escape behavior. */
+    const view = closestTo<HTMLElement>(
+      event.target,
+      ".workspace-leaf-content"
+    );
+    if (view && !this.host.roots().includes(view)) return;
 
     event.preventDefault();
     event.stopPropagation();
@@ -425,11 +458,8 @@ export class DragSort {
   };
 
   private readonly onDragStart = (event: DragEvent): void => {
-    const target = event.target;
-    if (!(target instanceof HTMLElement)) return;
-
-    const row = target.closest<HTMLElement>(ROW);
-    if (!row || !row.closest(CONTAINER) || !this.host.canDrag(row)) return;
+    const row = closestTo<HTMLElement>(event.target, ROW);
+    if (!row || !this.containerOf(row) || !this.host.canDrag(row)) return;
 
     const path = row.getAttribute("data-path");
     if (!path) return;
@@ -496,7 +526,7 @@ export class DragSort {
      host says is off limits. Worked out once per drag: the tree's shape is
      frozen while sorting, so the set cannot change under it. */
   private findSiblings(path: string, source: HTMLElement): HTMLElement[] {
-    const container = source.closest<HTMLElement>(CONTAINER);
+    const container = this.containerOf(source);
     if (!container) return [];
 
     const parent = parentKey(path);
@@ -528,7 +558,7 @@ export class DragSort {
      everywhere, and BAND_SLACK is what carries the answer across the margin
      without letting it reach past a neighbour. */
   private locate(x: number, y: number): Landing | null {
-    const container = this.source?.closest<HTMLElement>(CONTAINER);
+    const container = this.containerOf(this.source);
     if (!container) return null;
 
     /* Dragover fires wherever the pointer goes, the explorer included or not.
@@ -650,11 +680,11 @@ export class DragSort {
  * two compose instead of overwriting each other and the animation does not
  * have to stop the mode's idle motion to play.
  */
-export function animateReorder(docs: Document[], apply: () => void): void {
+export function animateReorder(roots: HTMLElement[], apply: () => void): void {
   const items: HTMLElement[] = [];
-  for (const doc of docs) {
+  for (const root of roots) {
     items.push(
-      ...Array.from(doc.querySelectorAll<HTMLElement>(`${CONTAINER} ${ITEM}`))
+      ...Array.from(root.querySelectorAll<HTMLElement>(`${CONTAINER} ${ITEM}`))
     );
   }
 
@@ -707,7 +737,7 @@ export function animateReorder(docs: Document[], apply: () => void): void {
      that happened as you switched away would leave every row frozen at its
      old offset with no callback ever coming to release them. A forced reflow
      runs regardless. */
-  for (const doc of docs) void doc.body.offsetHeight;
+  for (const root of roots) void root.offsetHeight;
 
 
   const ms = settleMs(furthest);

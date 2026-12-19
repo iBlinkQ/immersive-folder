@@ -1,9 +1,10 @@
 /* Everything the plugin paints lives here rather than in a stylesheet built
    at runtime. The rules cannot know which folder is focused, so they do not
    try: they cover every row, and JavaScript marks the rows that should stay
-   readable with .immersive-folder-reveal. Each reveal rule below carries one
-   class more than the cover rule it answers, so it wins on specificity and
-   not on source order. */
+   readable with .immersive-folder-reveal. The cover class belongs to the
+   native explorer view, keeping these rules local to its tree. Each reveal
+   rule carries one class more than the cover rule it answers, so it wins on
+   specificity and not on source order. */
 
 body {
   /* Override any of these in a snippet to pitch the bars to your theme. The

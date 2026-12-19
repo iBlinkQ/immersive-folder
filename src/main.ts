@@ -317,8 +317,8 @@ const ZH: Strings = {
    read without reaching into anything private. This one deliberately stays on
    the plain `document`: it is a global setting, and the main window is where
    it is guaranteed to be stamped. Everything that *draws* goes through
-   explorerDocuments() instead, which is a different question — not "which
-   window has focus" but "which windows are showing a file tree". */
+   explorerRoots() instead, which identifies the native file explorer views
+   across all of the workspace's windows. */
 
 function stringsFor(language: Language): Strings {
   const lang =
@@ -328,9 +328,9 @@ function stringsFor(language: Language): Strings {
   return lang.startsWith("zh") ? ZH : EN;
 }
 
-/* Everything the plugin draws hangs off this one body class, so lifting the
-   cover is a single class away and can never leave half-covered rows behind. */
-const BODY_CLASS = "immersive-folder-on";
+/* The cover class belongs to the native explorer view. Third-party views
+   may reuse its tree markup in the same document. */
+const COVER_CLASS = "immersive-folder-on";
 const BUTTON_CLASS = "immersive-folder-button";
 const SORT_BUTTON_CLASS = "immersive-folder-sort-button";
 const COPY_PATH_CLASS = "immersive-folder-copy-path";
@@ -349,7 +349,7 @@ const REVEAL_CLASS = "immersive-folder-reveal";
    the list as a whole did. */
 const FADE_STEPS = 10;
 const FADE_CLASS = "immersive-folder-fade-";
-/* On the body only while the cover is drawing itself in or lifting off, so
+/* On the explorer only while the cover is drawing itself in or lifting off, so
    the sweep in styles.css plays on the switch and on nothing else — not on a
    row scrolled into view a minute later, nor on the bars that change hands
    when you move to a note in another folder. */
@@ -428,7 +428,7 @@ export default class ImmersiveFolderPlugin extends Plugin {
     /* Read fresh rather than passed once, so switching language takes effect
        on the next pass without re-creating anything. */
     hint: () => this.t.dragHint,
-    documents: () => this.explorerDocuments(),
+    roots: () => this.explorerRoots(),
     canDrag: (row) => this.canDrag(row),
     /* Escape, from inside the mode. Not toggleSortMode(): that one asks
        whether the mode may be opened, and this direction never needs asking
@@ -446,12 +446,9 @@ export default class ImmersiveFolderPlugin extends Plugin {
   /* Null until the explorer has been found and its prototype patched, and
      null again for good on an Obsidian that does not have the methods. */
   private sortPatch: SortPatch | null = null;
-  /* The documents currently carrying the body class. Kept rather than
-     recomputed on the way out, because a document can stop holding an
-     explorer — a popped-out sidebar docked back into the main window — and the
-     class then has to come off the one it left behind, which no query for
-     "documents with an explorer in them" would still find. */
-  private readonly painted = new Set<Document>();
+  /* Remember the views carrying the cover so a removed or replaced explorer
+     can still be cleaned up. */
+  private readonly painted = new Set<HTMLElement>();
   /* The cover drawing itself in or lifting off, while it does. */
   private sweep: Sweep | null = null;
 
@@ -618,7 +615,7 @@ export default class ImmersiveFolderPlugin extends Plugin {
 
     /* Nothing open means no folder to focus on. Covering the lot would leave
        a column of anonymous bars with no way to navigate out of it, so the
-       cover lifts itself until something is open again. No focus, no body
+       cover lifts itself until something is open again. No focus, no cover
        class: the explorer is exactly as the theme drew it.
      *
        The one exception is a cover lifting off. The mode is already off and
@@ -645,60 +642,40 @@ export default class ImmersiveFolderPlugin extends Plugin {
     if (this.sweep && this.sweep.timer === null) this.timeSweep(this.sweep);
   }
 
-  /* Every document that currently holds a file explorer.
-   *
-     `activeDocument` used to be the anchor for all of this, and it is the
-     wrong one. It follows the *focused window*, not the tree. Pop a note out
-     into a window of its own and click into it — or open Settings, which 1.13
-     also puts in its own window — and the cover was painted onto a document
-     with no file list anywhere in it, while the explorer you were looking at
-     sat there uncovered. Measured on a real vault: the class landed on the
-     settings window's <body>, and that document answered zero for
-     `.nav-files-container`.
-   *
-     What the cover belongs to is the explorer, so the explorer is what it
-     asks. Usually one document; more than one when a sidebar has been popped
-     out while another window still shows a tree, and each of those wants the
-     same cover.
-   *
-     Recomputed on every pass rather than cached: a window can open, close, or
-     swallow a pane at any time, and every caller here already runs per
-     redraw. */
-  private explorerDocuments(): Document[] {
-    const docs: Document[] = [];
-    for (const leaf of this.app.workspace.getLeavesOfType("file-explorer")) {
-      const doc = leaf.view.containerEl.ownerDocument;
-      if (!docs.includes(doc)) docs.push(doc);
-    }
-    return docs;
+  /* Native explorer roots, regardless of window or focus. A document-wide
+     query would also find third-party panels that reuse .nav-files-container. */
+  private explorerRoots(): HTMLElement[] {
+    return this.app.workspace
+      .getLeavesOfType("file-explorer")
+      .map((leaf) => leaf.view.containerEl);
   }
 
-  /* The body class, on every document showing a tree and on no other. */
+  /* Draw only inside native explorer views. */
   private paint(): void {
     const wanted = this.focusPath !== null;
-    const live = this.explorerDocuments();
+    const live = this.explorerRoots();
 
-    for (const doc of Array.from(this.painted)) {
-      if (wanted && live.includes(doc)) continue;
-      doc.body.removeClass(BODY_CLASS, ENTERING_CLASS, LEAVING_CLASS);
-      this.painted.delete(doc);
+    for (const root of this.painted) {
+      if (wanted && live.includes(root)) continue;
+      root.removeClass(COVER_CLASS, ENTERING_CLASS, LEAVING_CLASS);
+      this.painted.delete(root);
     }
     if (!wanted) return;
 
     /* The sweep's class goes on in the same pass as the cover's, before
        anything has had a chance to draw: arriving a frame later, it would
        find every bar already in place and have nothing left to sweep in. */
-    for (const doc of live) {
-      doc.body.addClass(BODY_CLASS);
-      doc.body.toggleClass(ENTERING_CLASS, this.sweep?.way === "in");
-      doc.body.toggleClass(LEAVING_CLASS, this.sweep?.way === "out");
-      this.painted.add(doc);
+    for (const root of live) {
+      root.addClass(COVER_CLASS);
+      root.toggleClass(ENTERING_CLASS, this.sweep?.way === "in");
+      root.toggleClass(LEAVING_CLASS, this.sweep?.way === "out");
+      this.painted.add(root);
     }
   }
 
   private unpaint(): void {
-    for (const doc of this.painted) {
-      doc.body.removeClass(BODY_CLASS, ENTERING_CLASS, LEAVING_CLASS);
+    for (const root of this.painted) {
+      root.removeClass(COVER_CLASS, ENTERING_CLASS, LEAVING_CLASS);
     }
     this.painted.clear();
   }
@@ -752,8 +729,8 @@ export default class ImmersiveFolderPlugin extends Plugin {
   /* The longest any running sweep still has to go, in milliseconds. */
   private sweepRemaining(): number {
     let left = 0;
-    for (const doc of this.explorerDocuments()) {
-      for (const animation of doc.getAnimations()) {
+    for (const root of this.explorerRoots()) {
+      for (const animation of root.getAnimations({ subtree: true })) {
         /* By name rather than `instanceof CSSAnimation`, which is bound to
            the window it was evaluated in and says no to every animation in a
            popped-out one. */
@@ -781,6 +758,7 @@ export default class ImmersiveFolderPlugin extends Plugin {
   }
 
   private observeExplorer(): void {
+    this.observer.disconnect();
     for (const container of this.explorerQuery(".nav-files-container")) {
       /* Watch the path when an existing row is reused. Ignore the classes and
          labels this plugin writes so they do not schedule another pass. */
@@ -792,11 +770,11 @@ export default class ImmersiveFolderPlugin extends Plugin {
     }
   }
 
-  /* One selector, swept across every document with a tree in it. */
+  /* One selector, scoped to the native file explorer views. */
   private explorerQuery(selector: string): HTMLElement[] {
     const found: HTMLElement[] = [];
-    for (const doc of this.explorerDocuments()) {
-      found.push(...Array.from(doc.querySelectorAll<HTMLElement>(selector)));
+    for (const root of this.explorerRoots()) {
+      found.push(...Array.from(root.querySelectorAll<HTMLElement>(selector)));
     }
     return found;
   }
@@ -1157,7 +1135,7 @@ export default class ImmersiveFolderPlugin extends Plugin {
     /* Slide the rows rather than swapping them out from under the pointer —
        a list that simply looks different afterwards leaves you unsure the
        drop did what you meant. */
-    animateReorder(this.explorerDocuments(), () => this.sortExplorer());
+    animateReorder(this.explorerRoots(), () => this.sortExplorer());
 
   }
 
@@ -1234,8 +1212,8 @@ export default class ImmersiveFolderPlugin extends Plugin {
     const wantCover = buttons === "both" || buttons === "immersive";
     const wantSort = buttons === "both" || buttons === "sort";
 
-    for (const leaf of this.app.workspace.getLeavesOfType("file-explorer")) {
-      const bar = leaf.view.containerEl.querySelector<HTMLElement>(
+    for (const root of this.explorerRoots()) {
+      const bar = root.querySelector<HTMLElement>(
         ".nav-buttons-container"
       );
       if (!bar) continue;
