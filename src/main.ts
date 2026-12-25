@@ -8,8 +8,6 @@ import {
   SettingDefinitionItem,
   setIcon,
   TFolder,
-  WorkspaceMobileDrawer,
-  WorkspaceSidedock,
 } from "obsidian";
 
 /* The explorer's own insides — declared and runtime-checked in one place. */
@@ -399,6 +397,10 @@ function registerIcon(): void {
 export default class ImmersiveFolderPlugin extends Plugin {
   settings: ImmersiveFolderSettings = { ...DEFAULT_SETTINGS };
   private lastSyncedPath: string | null = null;
+  /* A mobile drawer can open without a workspace resize. Both drawers and
+     desktop docks toggle a class on the workspace when they open. Only watch
+     that element while a note is waiting, and recheck the actual dock state. */
+  private readonly sidebarObserver = new MutationObserver(() => this.syncExplorer());
   /* Null while the cover is down. An empty string means the vault root. */
   private focusPath: string | null = null;
   /* The explorer builds and discards rows as you scroll, so a row can turn up
@@ -442,6 +444,7 @@ export default class ImmersiveFolderPlugin extends Plugin {
 
     this.register(() => this.unpaint());
     this.register(() => this.observer.disconnect());
+    this.register(() => this.sidebarObserver.disconnect());
     this.register(() => this.clearMarks());
     this.register(() => this.removeButtons());
     this.register(() => this.releaseSorting());
@@ -463,8 +466,7 @@ export default class ImmersiveFolderPlugin extends Plugin {
     this.registerEvent(this.app.workspace.on("active-leaf-change", redraw));
     this.registerEvent(this.app.workspace.on("layout-change", redraw));
     this.registerEvent(this.app.vault.on("rename", redraw));
-    /* Opening a collapsed sidebar is only a resize, not a layout change. It
-       is the moment a sync skipped by explorerTucked() can finally run. */
+    /* Desktop docks request a resize once their opening animation ends. */
     this.registerEvent(
       this.app.workspace.on("resize", () => this.syncExplorer())
     );
@@ -942,42 +944,41 @@ export default class ImmersiveFolderPlugin extends Plugin {
      change, and re-collapsing the tree on each of those would fight the user
      every time they moved a pane or opened a sidebar. */
   private syncExplorer(): void {
+    this.sidebarObserver.disconnect();
     if (!this.settings.enabled) {
       this.lastSyncedPath = null;
       return;
     }
-
-    /* reveal-active-file also expands the sidebar the explorer sits in, so
-       running it here would pop a sidebar the user had closed every time
-       they switched notes. Wait instead: opening the sidebar fires a resize,
-       which calls back in while lastSyncedPath is still stale. */
-    if (this.explorerTucked()) return;
+    if (!this.settings.keepActiveInView && !this.settings.collapseOthers) return;
 
     const file = this.app.workspace.getActiveFile();
     if (!file || file.path === this.lastSyncedPath) return;
+
+    /* Leave lastSyncedPath untouched while the target is tucked away. When
+       it opens, read the current file again: several switches may have passed. */
+    if (this.explorerTucked()) {
+      this.sidebarObserver.observe(this.app.workspace.containerEl, {
+        attributeFilter: ["class"],
+      });
+      return;
+    }
     this.lastSyncedPath = file.path;
 
     if (this.settings.collapseOthers) this.collapseAway(file.parent?.path);
-    if (this.settings.keepActiveInView || this.settings.collapseOthers) {
-      (this.app as unknown as AppWithCommands).commands.executeCommandById(
-        "file-explorer:reveal-active-file"
-      );
-    }
+    (this.app as unknown as AppWithCommands).commands.executeCommandById(
+      "file-explorer:reveal-active-file"
+    );
   }
 
-  /* True when every file explorer lives in a collapsed sidebar. */
+  /* The native command reveals the first explorer, even if another is
+     visible. With no explorer it creates one in the left sidebar. */
   private explorerTucked(): boolean {
     const { leftSplit, rightSplit } = this.app.workspace;
-    const leaves = this.app.workspace.getLeavesOfType("file-explorer");
+    const [target] = this.app.workspace.getLeavesOfType("file-explorer");
+    const root = target?.getRoot() ?? leftSplit;
     return (
-      leaves.length > 0 &&
-      leaves.every((leaf) => {
-        const root = leaf.getRoot();
-        return (
-          (root === leftSplit || root === rightSplit) &&
-          (root as WorkspaceSidedock | WorkspaceMobileDrawer).collapsed
-        );
-      })
+      (root === leftSplit && leftSplit.collapsed) ||
+      (root === rightSplit && rightSplit.collapsed)
     );
   }
 
